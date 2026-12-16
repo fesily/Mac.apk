@@ -3482,6 +3482,10 @@ static bool macapk_gate_self_traced() {
 // us, this stays behind a default-OFF flag. REMOVAL CONDITION: a minimal interpreter of the pairip
 // string-decode + SetStaticObjectField handlers (Lane 1) that computes these values generally.
 // File format: repeated <u16 clen><class internal-name><u16 flen><field><u32 vlen><utf8 value>.
+// A String field takes the literal value; a java.lang.reflect.Method field takes
+// "<declaring-class>#<method-name>#<JVM-descriptor>" and is resolved with JNI
+// GetStaticMethodID/GetMethodID + ToReflectedMethod. The app's hidden helper DEX
+// (the one carried inside the pairip startup asset) must already be loadable.
 static void macapk_pairip_inject_pool(JNIEnv* env, const char* path) {
     FILE* f = std::fopen(path, "rb");
     if (!f) { std::fprintf(stderr, "[pairip-inject] cannot open %s\n", path); return; }
@@ -3509,7 +3513,38 @@ static void macapk_pairip_inject_pool(JNIEnv* env, const char* path) {
         if (!curCls) { nmiss++; continue; }
         jfieldID fid = env->GetStaticFieldID(curCls, fname.c_str(), "Ljava/lang/String;");
         if (env->ExceptionCheck()) env->ExceptionClear();
-        if (!fid) { nmiss++; continue; }
+        if (!fid) {
+            // java.lang.reflect.Method cache slot: value = class#method#descriptor
+            jfieldID mfid = env->GetStaticFieldID(curCls, fname.c_str(), "Ljava/lang/reflect/Method;");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (!mfid) { nmiss++; continue; }
+            size_t h1 = value.find('#'), h2 = (h1 == std::string::npos) ? std::string::npos : value.find('#', h1 + 1);
+            if (h1 == std::string::npos || h2 == std::string::npos) { nmiss++; continue; }
+            std::string tcls = value.substr(0, h1);
+            std::string tname = value.substr(h1 + 1, h2 - h1 - 1);
+            std::string tsig = value.substr(h2 + 1);
+            jclass tc = env->FindClass(tcls.c_str());
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (!tc) { nmiss++; continue; }
+            jboolean is_static = JNI_TRUE;
+            jmethodID mid = env->GetStaticMethodID(tc, tname.c_str(), tsig.c_str());
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (!mid) {
+                is_static = JNI_FALSE;
+                mid = env->GetMethodID(tc, tname.c_str(), tsig.c_str());
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            jobject rm = mid ? env->ToReflectedMethod(tc, mid, is_static) : nullptr;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(tc);
+            if (rm) {
+                env->SetStaticObjectField(curCls, mfid, rm);
+                if (env->ExceptionCheck()) { env->ExceptionClear(); nmiss++; }
+                else nset++;
+                env->DeleteLocalRef(rm);
+            } else nmiss++;
+            continue;
+        }
         jstring js = env->NewStringUTF(value.c_str());
         if (env->ExceptionCheck()) { env->ExceptionClear(); if (js) env->DeleteLocalRef(js); nmiss++; continue; }
         env->SetStaticObjectField(curCls, fid, js);
@@ -3517,7 +3552,7 @@ static void macapk_pairip_inject_pool(JNIEnv* env, const char* path) {
         env->DeleteLocalRef(js);
     }
     if (curCls) env->DeleteLocalRef(curCls);
-    std::fprintf(stderr, "[pairip-inject] populated %d pooled string fields (%d missed) from %s\n",
+    std::fprintf(stderr, "[pairip-inject] populated %d pooled fields (%d missed) from %s\n",
                  nset, nmiss, path);
     std::fflush(stderr);
 }

@@ -208,6 +208,32 @@ MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_ORIG)
 MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_ASLOT)
 #undef MACAPK_JNI_BARE_ASLOT
 
+// CallNonvirtual* slots: four named GP args (env, obj, clazz, mid), so the
+// first variadic argument is x4 and __gr_offs is -(8-4)*8 = -32. The `...A`
+// slot takes the class as its type-resolution target.
+#define MACAPK_JNI_BARE_NV_SLOTS(X)                                     \
+    X(CallNonvirtualObjectMethod , jobject )                            \
+    X(CallNonvirtualBooleanMethod, jboolean)                            \
+    X(CallNonvirtualByteMethod   , jbyte   )                            \
+    X(CallNonvirtualCharMethod   , jchar   )                            \
+    X(CallNonvirtualShortMethod  , jshort  )                            \
+    X(CallNonvirtualIntMethod    , jint    )                            \
+    X(CallNonvirtualLongMethod   , jlong   )                            \
+    X(CallNonvirtualFloatMethod  , jfloat  )                            \
+    X(CallNonvirtualDoubleMethod , jdouble )                            \
+    X(CallNonvirtualVoidMethod   , void    )
+
+#define MACAPK_JNI_BARE_NV_ORIG(NAME, RET) \
+    extern "C" void* g_macapk_jni_bare_orig_ ## NAME = nullptr;
+MACAPK_JNI_BARE_NV_SLOTS(MACAPK_JNI_BARE_NV_ORIG)
+#undef MACAPK_JNI_BARE_NV_ORIG
+
+#define MACAPK_JNI_BARE_NV_ASLOT(NAME, RET) \
+    static RET (*g_macapk_jni_bare_A_ ## NAME)( \
+        JNIEnv*, jobject, jclass, jmethodID, const jvalue*) = nullptr;
+MACAPK_JNI_BARE_NV_SLOTS(MACAPK_JNI_BARE_NV_ASLOT)
+#undef MACAPK_JNI_BARE_NV_ASLOT
+
 // ---------------------------------------------------------------------------
 // The C worker. Entered ONLY on the bionic path (the trampoline already
 // decided), so there is no caller test here -- `ap` is always a real AAPCS64
@@ -244,6 +270,30 @@ MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_ASLOT)
     }
 MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_WORKER)
 #undef MACAPK_JNI_BARE_WORKER
+
+#define MACAPK_JNI_BARE_NV_WORKER(NAME, RET)                               \
+    extern "C" RET macapk_jni_bare_worker_ ## NAME(                        \
+            JNIEnv* env, jobject o, jclass cls, jmethodID mid, void* ap) { \
+        if (!o || !cls) {                                                  \
+            __macapk_jni_bare_null_recv_log(#NAME);                        \
+            return (RET)0;                                                 \
+        }                                                                  \
+        if (!g_macapk_jni_bare_A_ ## NAME) return (RET)0;                  \
+        jvalue argv_inline[16];                                            \
+        std::vector<jvalue> argv_heap;                                     \
+        jvalue* argv = argv_inline;                                        \
+        size_t cap = 16;                                                   \
+        size_t argc = __macapk_jni_bare_argc(env,                          \
+                          reinterpret_cast<jobject>(cls), 1, 0, mid);      \
+        if (argc > cap) { argv_heap.assign(argc, jvalue{});                \
+                          argv = argv_heap.data(); cap = argc; }           \
+        std::memset(argv, 0, cap * sizeof(jvalue));                        \
+        __macapk_jni_bare_repack(env, reinterpret_cast<jobject>(cls),       \
+                                 1, 0, mid, ap, argv, cap);                \
+        return g_macapk_jni_bare_A_ ## NAME(env, o, cls, mid, argv);       \
+    }
+MACAPK_JNI_BARE_NV_SLOTS(MACAPK_JNI_BARE_NV_WORKER)
+#undef MACAPK_JNI_BARE_NV_WORKER
 
 // ---------------------------------------------------------------------------
 // The naked trampolines.
@@ -326,6 +376,60 @@ MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_WORKER)
 MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_TRAMP)
 #undef MACAPK_JNI_BARE_TRAMP
 
+// Nonvirtual trampolines: same frame, but x0..x3 are named (the 4th is the
+// jmethodID) and x4..x7 hold varargs. [sp+0x80..0x9F] is the GP save area;
+// gr_top = sp+0xA0 and gr_offs = -32.
+#define MACAPK_JNI_BARE_NV_TRAMP(NAME, RET)                                  \
+    extern "C" __attribute__((naked))                                        \
+    RET macapk_jni_bare_ ## NAME(JNIEnv*, jobject, jclass, jmethodID, ...) { \
+        __asm__ volatile(                                                    \
+            "sub  sp, sp, #0x100\n"                                          \
+            "stp  x29, x30, [sp, #0xF0]\n"                                   \
+            "add  x29, sp, #0xF0\n"                                          \
+            "stp  q0, q1, [sp, #0x00]\n"                                     \
+            "stp  q2, q3, [sp, #0x20]\n"                                     \
+            "stp  q4, q5, [sp, #0x40]\n"                                     \
+            "stp  q6, q7, [sp, #0x60]\n"                                     \
+            "stp  x4, x5, [sp, #0x80]\n"                                     \
+            "stp  x6, x7, [sp, #0x90]\n"                                     \
+            "stp  x0, x1, [sp, #0xD0]\n"                                     \
+            "stp  x2, x3, [sp, #0xE0]\n"                                     \
+            "mov  x0, x30\n"                                                 \
+            "bl   ___macapk_jni_bare_is_bionic_caller\n"                     \
+            "cbz  w0, Lmjb_" #NAME "_host\n"                                 \
+            "add  x8, sp, #0x100\n"                                          \
+            "add  x9, sp, #0xA0\n"                                           \
+            "stp  x8, x9, [sp, #0xB0]\n"                                     \
+            "add  x8, sp, #0x80\n"                                           \
+            "mov  x9, #-32\n"                                                \
+            "movk x9, #0xff80, lsl #32\n"                                    \
+            "stp  x8, x9, [sp, #0xC0]\n"                                     \
+            "ldp  x0, x1, [sp, #0xD0]\n"                                     \
+            "ldp  x2, x3, [sp, #0xE0]\n"                                     \
+            "add  x4, sp, #0xB0\n"                                           \
+            "bl   _macapk_jni_bare_worker_" #NAME "\n"                       \
+            "ldp  x29, x30, [sp, #0xF0]\n"                                   \
+            "add  sp, sp, #0x100\n"                                          \
+            "ret\n"                                                          \
+            "Lmjb_" #NAME "_host:\n"                                         \
+            "ldp  q0, q1, [sp, #0x00]\n"                                     \
+            "ldp  q2, q3, [sp, #0x20]\n"                                     \
+            "ldp  q4, q5, [sp, #0x40]\n"                                     \
+            "ldp  q6, q7, [sp, #0x60]\n"                                     \
+            "ldp  x4, x5, [sp, #0x80]\n"                                     \
+            "ldp  x6, x7, [sp, #0x90]\n"                                     \
+            "ldp  x0, x1, [sp, #0xD0]\n"                                     \
+            "ldp  x2, x3, [sp, #0xE0]\n"                                     \
+            "ldp  x29, x30, [sp, #0xF0]\n"                                   \
+            "add  sp, sp, #0x100\n"                                          \
+            "adrp x16, _g_macapk_jni_bare_orig_" #NAME "@PAGE\n"             \
+            "ldr  x16, [x16, _g_macapk_jni_bare_orig_" #NAME "@PAGEOFF]\n"   \
+            "br   x16\n"                                                     \
+        );                                                                   \
+    }
+MACAPK_JNI_BARE_NV_SLOTS(MACAPK_JNI_BARE_NV_TRAMP)
+#undef MACAPK_JNI_BARE_NV_TRAMP
+
 // ---------------------------------------------------------------------------
 // Install. Called from the tail of bionic_shim.cpp's
 // __macapk_install_jni_bionic_variadic_bridge, which means (a) the `...V` and
@@ -375,6 +479,13 @@ extern "C" void __macapk_install_jni_bare_ellipsis_bridge(void* vtable_p) {
     ++n;
     MACAPK_JNI_BARE_SLOTS(MACAPK_JNI_BARE_INSTALL)
 #undef MACAPK_JNI_BARE_INSTALL
+#define MACAPK_JNI_BARE_NV_INSTALL(NAME, RET) \
+    g_macapk_jni_bare_A_ ## NAME    = vt->NAME ## A;                      \
+    g_macapk_jni_bare_orig_ ## NAME = reinterpret_cast<void*>(vt->NAME);  \
+    vt->NAME = &macapk_jni_bare_ ## NAME;                                 \
+    ++n;
+    MACAPK_JNI_BARE_NV_SLOTS(MACAPK_JNI_BARE_NV_INSTALL)
+#undef MACAPK_JNI_BARE_NV_INSTALL
     std::fprintf(stderr,
         "[jni-bare-bridge] installed: %d bare-ellipsis slots patched on "
         "vtable %p (plain-C guest JNI upcalls now read their variadic args "

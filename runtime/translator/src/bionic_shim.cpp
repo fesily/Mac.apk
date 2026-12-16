@@ -3268,6 +3268,46 @@ extern "C" void* __macapk_arm64_memset(void* destination,int value,size_t length
 
 static void macapk_segv_handler(int sig, siginfo_t* info, void* ucontext) {
 #if defined(__APPLE__) && defined(__aarch64__)
+    if (std::getenv("MACAPK_CRASH_REGS")) {
+        if (auto* uc = static_cast<ucontext_t*>(ucontext); uc && uc->uc_mcontext) {
+            auto* ss = &uc->uc_mcontext->__ss;
+            if (!info || info->si_addr != reinterpret_cast<void*>(ss->__pc)
+                || info->si_addr != reinterpret_cast<void*>(ss->__x[1])) goto skip_crash_regs;
+            std::fprintf(stderr,
+                "[crash-regs] sig=%d addr=%p pc=%#llx lr=%#llx sp=%#llx fp=%#llx x0=%#llx x1=%#llx x2=%#llx x8=%#llx x9=%#llx x19=%#llx x20=%#llx x21=%#llx\n",
+                sig, info ? info->si_addr : nullptr,
+                (unsigned long long)ss->__pc, (unsigned long long)ss->__lr,
+                (unsigned long long)ss->__sp, (unsigned long long)ss->__fp,
+                (unsigned long long)ss->__x[0], (unsigned long long)ss->__x[1],
+                (unsigned long long)ss->__x[2], (unsigned long long)ss->__x[8],
+                (unsigned long long)ss->__x[9], (unsigned long long)ss->__x[19],
+                (unsigned long long)ss->__x[20], (unsigned long long)ss->__x[21]);
+            std::fflush(stderr);
+            if (info && info->si_addr == reinterpret_cast<void*>(ss->__pc)) {
+                uint64_t x0 = ss->__x[0], x8 = ss->__x[8];
+                uint64_t b = x8 - 0xea0767ULL;
+                auto rd64 = [](uint64_t a) -> uint64_t { return *reinterpret_cast<const uint64_t*>(a); };
+                auto rd32 = [](uint64_t a) -> uint32_t { return *reinterpret_cast<const uint32_t*>(a); };
+                std::fprintf(stderr,
+                    "[crash-regs2] x0=%#llx x8=%#llx base?=%#llx got368=%#llx insn3804=%#x obj0=%#llx obj1=%#llx\n",
+                    (unsigned long long)x0, (unsigned long long)x8, (unsigned long long)b,
+                    (unsigned long long)rd64(b + 0xeef368), rd32(b + 0x8d3804),
+                    (unsigned long long)rd64(x0), (unsigned long long)rd64(x0 + 8));
+                std::fprintf(stderr,
+                    "[crash-regs2] ctor37f0=%#x/%#x/%#x/%#x/%#x/%#x/%#x/%#x\n",
+                    rd32(b + 0x8d37f0), rd32(b + 0x8d37f4), rd32(b + 0x8d37f8), rd32(b + 0x8d37fc),
+                    rd32(b + 0x8d3800), rd32(b + 0x8d3804), rd32(b + 0x8d3808), rd32(b + 0x8d380c));
+                std::fprintf(stderr, "[crash-regs2] around x0-0x40:\n");
+                for (int i = -0x40; i < 0x80; i += 16) {
+                    uint64_t a = x0 + (uint64_t)(int64_t)i;
+                    std::fprintf(stderr, "  %+04x: %016llx %016llx\n", i,
+                        (unsigned long long)rd64(a), (unsigned long long)rd64(a + 8));
+                }
+                std::fflush(stderr);
+            }
+        }
+    }
+skip_crash_regs:
     // pairip resolver guard (FIRST -- cheapest, and a fault here is expected): a fault
     // while a resolver program is running is its self-verify detonation. Unwind back to
     // __macapk_pairip_run_resolver, which returns as if the resolver completed (its GOT
@@ -61636,8 +61676,15 @@ jobject (*g_orig_NewObjectA)             (JNIEnv*, jclass , jmethodID, const jva
 // Remaining GP-integer variadic slots (jbyte/jchar/jshort). Same
 // currently-broken-if-called class as NewObject: a Bionic caller hits
 // HotSpot's Apple-ABI V variant. All-GP signatures, so the existing
-// bionic_pack_gp_args repack is correct. (Nonvirtual* V variants are
-// rare and remain unbridged.)
+// bionic_pack_gp_args repack is correct.
+//
+// CallNonvirtual* V variants take one extra named GP argument (the
+// jclass that owns the resolved method): (env, obj, clazz, mid, ...).
+// Unbridged they hit HotSpot's Apple-ABI jni_CallNonvirtual*MethodV with
+// a Bionic va_list and crash inside JavaCallArguments::parameters() --
+// measured on DST's libapkvisionorg.so, whose inline C++ wrapper calls
+// CallNonvirtualVoidMethodV to run XAPKFile.<init>. The same macro plus
+// the clazz as the type-resolution target bridges them.
 //
 // Float/Double V variants (v1.0.347): the deferred FP variadic JNI
 // call SURFACED -- HCR 1.68.1's cocos engine calls
@@ -61669,6 +61716,23 @@ jfloat  (*g_orig_CallFloatMethodA)        (JNIEnv*, jobject, jmethodID, const jv
 jfloat  (*g_orig_CallStaticFloatMethodA)  (JNIEnv*, jclass , jmethodID, const jvalue*) = nullptr;
 jdouble (*g_orig_CallDoubleMethodA)       (JNIEnv*, jobject, jmethodID, const jvalue*) = nullptr;
 jdouble (*g_orig_CallStaticDoubleMethodA) (JNIEnv*, jclass , jmethodID, const jvalue*) = nullptr;
+
+// Nonvirtual family: V/A shape is (env, obj, clazz, mid, ...). Saved for
+// both host forwarding (V) and Bionic repack (A).
+#define MACAPK_DEFINE_NONVIRTUAL_ORIG(NAME, RET) \
+    RET (*g_orig_ ## NAME ## V)(JNIEnv*, jobject, jclass, jmethodID, va_list) = nullptr; \
+    RET (*g_orig_ ## NAME ## A)(JNIEnv*, jobject, jclass, jmethodID, const jvalue*) = nullptr;
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualObjectMethod , jobject )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualBooleanMethod, jboolean)
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualByteMethod   , jbyte   )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualCharMethod   , jchar   )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualShortMethod  , jshort  )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualIntMethod    , jint    )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualLongMethod   , jlong   )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualFloatMethod  , jfloat  )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualDoubleMethod , jdouble )
+MACAPK_DEFINE_NONVIRTUAL_ORIG(CallNonvirtualVoidMethod   , void    )
+#undef MACAPK_DEFINE_NONVIRTUAL_ORIG
 
 // ---- Signature-aware Bionic va_list repack ------------------------
 //
@@ -62014,6 +62078,41 @@ MACAPK_BIONIC_JNI_BRIDGE(CallStaticFloatMethod , jfloat  , jclass , true , true 
 MACAPK_BIONIC_JNI_BRIDGE(CallDoubleMethod      , jdouble , jobject, false, false)
 MACAPK_BIONIC_JNI_BRIDGE(CallStaticDoubleMethod, jdouble , jclass , true , true )
 #undef MACAPK_BIONIC_JNI_BRIDGE
+
+#define MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(NAME, RET)                       \
+    RET macapk_jni_ ## NAME ## V_shim(JNIEnv* env, jobject o, jclass cls,    \
+                                      jmethodID mid, va_list ap) {           \
+        if (!o || !cls) {                                                    \
+            macapk_jni_null_recv_log(#NAME);                                 \
+            return (RET)0;                                                   \
+        }                                                                    \
+        if (!macapk_bridge_passthrough()                                     \
+            && caller_is_bionic(__builtin_return_address(0))) {              \
+            jvalue argv_inline[16];                                          \
+            std::vector<jvalue> argv_heap;                                   \
+            jvalue* argv = argv_inline;                                      \
+            size_t cap = 16;                                                 \
+            size_t argc = bionic_jni_arg_count(env, cls, true, false, mid);  \
+            if (argc > cap) { argv_heap.resize(argc); argv = argv_heap.data();\
+                              cap = argc; }                                  \
+            bionic_repack_args(env, cls, true, false, mid,                   \
+                reinterpret_cast<BionicVaListJNI*>(ap), argv, cap);          \
+            return g_orig_ ## NAME ## A(env, o, cls, mid, argv);             \
+        }                                                                    \
+        return g_orig_ ## NAME ## V(env, o, cls, mid, ap);                   \
+    }
+
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualObjectMethod , jobject )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualBooleanMethod, jboolean)
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualByteMethod   , jbyte   )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualCharMethod   , jchar   )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualShortMethod  , jshort  )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualIntMethod    , jint    )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualLongMethod   , jlong   )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualFloatMethod  , jfloat  )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualDoubleMethod , jdouble )
+MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE(CallNonvirtualVoidMethod   , void    )
+#undef MACAPK_BIONIC_JNI_NONVIRTUAL_BRIDGE
 }  // namespace
 
 // --- Exports for the BARE-ELLIPSIS half of this bridge ----------------
@@ -64986,6 +65085,26 @@ extern "C" void __macapk_install_jni_bionic_variadic_bridge(JNIEnv* env) {
     g_orig_CallStaticFloatMethodA  = vtable->CallStaticFloatMethodA;
     g_orig_CallDoubleMethodA       = vtable->CallDoubleMethodA;
     g_orig_CallStaticDoubleMethodA = vtable->CallStaticDoubleMethodA;
+    g_orig_CallNonvirtualObjectMethodV  = vtable->CallNonvirtualObjectMethodV;
+    g_orig_CallNonvirtualObjectMethodA  = vtable->CallNonvirtualObjectMethodA;
+    g_orig_CallNonvirtualBooleanMethodV = vtable->CallNonvirtualBooleanMethodV;
+    g_orig_CallNonvirtualBooleanMethodA = vtable->CallNonvirtualBooleanMethodA;
+    g_orig_CallNonvirtualByteMethodV    = vtable->CallNonvirtualByteMethodV;
+    g_orig_CallNonvirtualByteMethodA    = vtable->CallNonvirtualByteMethodA;
+    g_orig_CallNonvirtualCharMethodV    = vtable->CallNonvirtualCharMethodV;
+    g_orig_CallNonvirtualCharMethodA    = vtable->CallNonvirtualCharMethodA;
+    g_orig_CallNonvirtualShortMethodV   = vtable->CallNonvirtualShortMethodV;
+    g_orig_CallNonvirtualShortMethodA   = vtable->CallNonvirtualShortMethodA;
+    g_orig_CallNonvirtualIntMethodV     = vtable->CallNonvirtualIntMethodV;
+    g_orig_CallNonvirtualIntMethodA     = vtable->CallNonvirtualIntMethodA;
+    g_orig_CallNonvirtualLongMethodV    = vtable->CallNonvirtualLongMethodV;
+    g_orig_CallNonvirtualLongMethodA    = vtable->CallNonvirtualLongMethodA;
+    g_orig_CallNonvirtualFloatMethodV   = vtable->CallNonvirtualFloatMethodV;
+    g_orig_CallNonvirtualFloatMethodA   = vtable->CallNonvirtualFloatMethodA;
+    g_orig_CallNonvirtualDoubleMethodV  = vtable->CallNonvirtualDoubleMethodV;
+    g_orig_CallNonvirtualDoubleMethodA  = vtable->CallNonvirtualDoubleMethodA;
+    g_orig_CallNonvirtualVoidMethodV    = vtable->CallNonvirtualVoidMethodV;
+    g_orig_CallNonvirtualVoidMethodA    = vtable->CallNonvirtualVoidMethodA;
     g_orig_GetStringUTFChars       = vtable->GetStringUTFChars;
     g_orig_ReleaseStringUTFChars   = vtable->ReleaseStringUTFChars;
     g_orig_DeleteGlobalRefSlot     = vtable->DeleteGlobalRef;
@@ -65031,6 +65150,16 @@ extern "C" void __macapk_install_jni_bionic_variadic_bridge(JNIEnv* env) {
     vtable->CallStaticFloatMethodV   = macapk_jni_CallStaticFloatMethodV_shim;
     vtable->CallDoubleMethodV        = macapk_jni_CallDoubleMethodV_shim;
     vtable->CallStaticDoubleMethodV  = macapk_jni_CallStaticDoubleMethodV_shim;
+    vtable->CallNonvirtualObjectMethodV  = macapk_jni_CallNonvirtualObjectMethodV_shim;
+    vtable->CallNonvirtualBooleanMethodV = macapk_jni_CallNonvirtualBooleanMethodV_shim;
+    vtable->CallNonvirtualByteMethodV    = macapk_jni_CallNonvirtualByteMethodV_shim;
+    vtable->CallNonvirtualCharMethodV    = macapk_jni_CallNonvirtualCharMethodV_shim;
+    vtable->CallNonvirtualShortMethodV   = macapk_jni_CallNonvirtualShortMethodV_shim;
+    vtable->CallNonvirtualIntMethodV     = macapk_jni_CallNonvirtualIntMethodV_shim;
+    vtable->CallNonvirtualLongMethodV    = macapk_jni_CallNonvirtualLongMethodV_shim;
+    vtable->CallNonvirtualFloatMethodV   = macapk_jni_CallNonvirtualFloatMethodV_shim;
+    vtable->CallNonvirtualDoubleMethodV  = macapk_jni_CallNonvirtualDoubleMethodV_shim;
+    vtable->CallNonvirtualVoidMethodV    = macapk_jni_CallNonvirtualVoidMethodV_shim;
     vtable->GetStringUTFChars        = macapk_jni_GetStringUTFChars_guard;
     vtable->ReleaseStringUTFChars    = macapk_jni_ReleaseStringUTFChars_guard;
     // v1.0.1595: front the rest of the String-read family with the handle probe,
@@ -65180,8 +65309,9 @@ extern "C" void __macapk_install_jni_bionic_variadic_bridge(JNIEnv* env) {
     // since we lift / load it ourselves) and frees JFR to keep
     // incrementing its counter.
     std::fprintf(stderr,
-        "[bionic-jni-bridge] installed: 21 V-variant slots patched on vtable %p "
-        "(10 Call*Method + NewObject + Byte/Char/Short + Float/Double) "
+        "[bionic-jni-bridge] installed: 31 V-variant slots patched on vtable %p "
+        "(10 Call*Method + NewObject + Byte/Char/Short + Float/Double + "
+        "10 CallNonvirtual*Method) "
         "+ NULL-jstring guard on Get/ReleaseStringUTFChars; "
         "left page RW to preserve JFR atomic counters\n",
         (void*)vtable);
