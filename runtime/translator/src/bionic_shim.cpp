@@ -61974,7 +61974,14 @@ bool caller_is_bionic(const void* retaddr) {
         return (hit & 1u) != 0;
     Dl_info info;
     bool bionic;
-    if (dladdr(retaddr, &info) == 0) bionic = true;  // not dyld-known
+    // xctrace shadow layout maps guest ELF code inside the wrapper's
+    // __TEXT,__text Mach-O segment, so dladdr() now names the wrapper for
+    // guest PCs. Those are still Bionic-compiled callers with a Bionic
+    // va_list: classify by the guest-image registry first, before dladdr.
+    if (__macapk_arm64_guest_image_for_pc(
+            reinterpret_cast<uintptr_t>(retaddr), nullptr)) {
+        bionic = true;
+    } else if (dladdr(retaddr, &info) == 0) bionic = true;  // not dyld-known
     // Defensive: dladdr can succeed but leave fname empty for some
     // anonymous mappings. Treat empty as bionic too.
     else if (!info.dli_fname || info.dli_fname[0] == '\0') bionic = true;

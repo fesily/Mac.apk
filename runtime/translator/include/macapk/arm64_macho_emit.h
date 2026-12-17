@@ -80,6 +80,13 @@ namespace macapk::translator {
 //
 // Returns 0 on success, non-zero on any failure (the caller treats a
 // non-zero return as a translation failure, exactly like clang's).
+//   guest_span       -- non-zero enables the xctrace shadow layout: the
+//                        no-embed wrapper reserves a fake executable
+//                        region inside __TEXT,__text at guest_vmaddr,
+//                        maps the guest ELF at wrapper_load + guest_vmaddr
+//                        at load time, and carries local symbols for the
+//                        guest exports there so xctrace/Instruments
+//                        symbolize guest frames directly.
 int emit_arm64_wrapper_dylib(const std::string& out_path,
                              const std::vector<const macapk::translator::Symbol64*>& exports,
                              const uint8_t* elf_blob,
@@ -89,6 +96,7 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
                              const std::string& shim_install_name,
                              const std::string& shim_dir,
                              bool verbose,
-                             bool deferred_jni_onload = false);
+                             bool deferred_jni_onload = false,
+                             uint64_t guest_span = 0);
 
 }  // namespace macapk::translator

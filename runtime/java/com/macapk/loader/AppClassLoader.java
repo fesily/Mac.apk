@@ -2230,7 +2230,10 @@ public final class AppClassLoader extends dalvik.system.PathClassLoader {
      *  non-zero (so a dylib built at bias 0 is re-translated once a bias is wanted). */
     private String wantedNativeId(File cached, String id) {
         long bias = expectedBias(cached);
-        return bias == 0 ? id : id + "+bias=0x" + Long.toHexString(bias);
+        String out = bias == 0 ? id : id + "+bias=0x" + Long.toHexString(bias);
+        String xmap = System.getenv("MACAPK_ARM64_XCTRACE_MAP");
+        if (xmap != null && !xmap.isEmpty() && !xmap.equals("0")) out += "+xmap=1";
+        return out;
     }
 
     /** v1.0.152: walk the APK's lib/<abi>/ dir and translate EVERY .so

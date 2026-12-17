@@ -344,7 +344,8 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
                              const std::string& shim_install_name,
                              const std::string& shim_dir,
                              bool verbose,
-                             bool deferred_jni_onload) {
+                             bool deferred_jni_onload,
+                             uint64_t guest_span) {
     const size_t N = exports.size();
 
     // t3-mmap-emit (2026-07-24): which of the two wrapper formats to emit.
@@ -364,6 +365,16 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
     // trampolines, the export trie, symtab, rebase/bind opcodes, the
     // __DATA and __LINKEDIT layout -- is format-independent.
     const bool no_embed = !so_path_rel.empty();
+    // xctrace shadow layout (MACAPK_ARM64_XCTRACE_MAP=1): the wrapper's
+    // __TEXT,__text section reserves a page-aligned region after the
+    // wrapper's own constructor/trampolines. The loader maps the guest ELF
+    // there (MAP_FIXED, at wrapper_load + guest_vmaddr); local nlist
+    // entries point at guest_vmaddr + st_value. Because those addresses are
+    // inside the wrapper's dyld-loaded Mach-O image, xctrace attributes and
+    // symbolizes guest frames without any external map file.
+    const bool shadow = no_embed && guest_span > 0;
+    uint64_t guest_vmaddr = 0;       // image-relative guest mapping base
+    uint64_t guest_region_size = 0;  // page-rounded guest span reserved in __TEXT
 
     // ---- install name for LC_ID_DYLIB: @rpath/<soname>.dylib ----------
     const std::string id_name = "@rpath/" + soname + ".dylib";
@@ -476,6 +487,8 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
     uint64_t bss_vmaddr = 0;         // __bss base (handle, then targets[])
     uint64_t nameptrs_vmaddr = 0;    // __nameptrs base
     uint64_t elfblob_vmaddr = 0;     // __elfblob base (constructor arg0)
+    // (guest_vmaddr is declared before the load-command sizing below so
+    // gen_ctor can materialize it as arg2 without changing its length.)
 
     // blob_size constant baked into the constructor (size_t arg to load).
     const uint64_t blob_size_const = elf_size;
@@ -513,6 +526,13 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
             const uint64_t s = cstr_vmaddr + soname_str_rel;
             adrp_to(1, s);
             w.push_back(enc_add_imm(1, 1, uint32_t(s & 0xfff), 0));
+            if (shadow) {
+                // arg2 = runtime address of the reserved guest region
+                // (wrapper_load + guest_vmaddr). The loader maps the ELF
+                // at this exact base so it lands inside __TEXT,__text.
+                adrp_to(2, guest_vmaddr);
+                w.push_back(enc_add_imm(2, 2, uint32_t(guest_vmaddr & 0xfff), 0));
+            }
         } else {
             // --- arg0 = blob start (__elfblob vmaddr).
             // adrp x0, elfblob ; add x0, x0, #pageoff
@@ -638,14 +658,30 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
     uint64_t text_size = ctor_bytes;
     for (size_t i = 0; i < N; ++i) text_size += tramp_insn_count(i) * 4;
 
+    // In shadow mode, __text continues past the wrapper code over a
+    // zero-filled reserved window [guest_vmaddr, guest_vmaddr+span).
+    // Leave one full host page between the wrapper code and the guest
+    // mapping so an unaligned fallback or a stray write cannot touch the
+    // constructor/trampolines. __cstring moves after the guest window so
+    // the two sections do not overlap.
+    if (shadow) {
+        guest_region_size = round_up(guest_span, kPageSize);
+        guest_vmaddr = round_up(text_section_off + text_size + kPageSize, kPageSize);
+    }
+    const uint64_t text_section_end =
+        shadow ? (guest_vmaddr + guest_region_size)
+               : (text_section_off + text_size);
+    const uint64_t text_section_size = text_section_end - text_section_off;
+
     // __elfblob at 16-aligned offset after __text (embedded format only);
-    // __cstring right after it (1-aligned). In the no-embed format there
-    // is no __elfblob, so __cstring takes its place directly.
+    // __cstring right after the wrapper/guest text window. In the no-embed
+    // format there is no __elfblob, so __cstring takes its place directly.
     const uint64_t elfblob_off =
-        no_embed ? 0 : round_up(text_section_off + text_size, 16);
+        no_embed ? 0 : round_up(text_section_end, 16);
     const uint64_t cstr_off =
-        no_embed ? round_up(text_section_off + text_size, 16)
-                 : elfblob_off + elf_size;
+        shadow ? round_up(text_section_end, 16)
+               : (no_embed ? round_up(text_section_off + text_size, 16)
+                           : elfblob_off + elf_size);
     const uint64_t text_used_end = cstr_off + cstr.size();
     const uint64_t text_filesize = round_up(text_used_end, kPageSize);
     const uint64_t text_vmsize = text_filesize;
@@ -820,8 +856,9 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
     // used -- there is no way for the two to disagree.
     Buf bind;
     const char* bind_names[2] = {
-        no_embed ? "___macapk_arm64_native_load_from_path"
-                 : "___macapk_arm64_native_load",
+        shadow ? "___macapk_arm64_native_load_from_path_at"
+               : (no_embed ? "___macapk_arm64_native_load_from_path"
+                           : "___macapk_arm64_native_load"),
         "___macapk_arm64_native_dlsym",
     };
     for (int i = 0; i < 2; ++i) {
@@ -850,12 +887,33 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
     std::vector<uint8_t> export_blob = ExportTrie(trie_entries).serialize();
 
     // ---- symtab + strtab --------------------------------------------
-    // Symbol order: locals (none), ext-defined (N trampolines), undef (2).
-    // String table: byte0 = \0, then NUL-terminated names.
+    // Symbol order: guest locals (shadow mode), ext-defined (N
+    // trampolines), undef (2). String table: byte0 = \0, then names.
     Buf strtab;
     strtab.u8(0);  // index 0 == empty string
     std::vector<struct nlist_64> nlist;
-    nlist.reserve(N + 2);
+    nlist.reserve(N + 2 + (shadow ? N : 0));
+    // Local symbols for the guest ELF functions, at the exact addresses
+    // where the loader will map the guest text (inside __TEXT,__text).
+    // Keeping them local (N_SECT, no N_EXT) leaves the export trie and
+    // dlsym behavior unchanged; CoreSymbolication still reads them.
+    uint32_t nlocalsym = 0;
+    if (shadow) {
+        for (size_t i = 0; i < N; ++i) {
+            const Symbol64* s = exports[i];
+            if (!s || s->address == 0 || s->name.empty()) continue;
+            struct nlist_64 nl{};
+            std::string sym = "_" + s->name;
+            nl.n_un.n_strx = uint32_t(strtab.size());
+            strtab.cstr(sym);
+            nl.n_type = N_SECT;            // local defined
+            nl.n_sect = 1;                 // 1-based: __text
+            nl.n_desc = 0;
+            nl.n_value = guest_vmaddr + s->address;
+            nlist.push_back(nl);
+            ++nlocalsym;
+        }
+    }
     // ext-defined: the N trampolines, n_sect = 1 (__text is section 1).
     for (size_t i = 0; i < N; ++i) {
         struct nlist_64 nl{};
@@ -975,7 +1033,7 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
             hdr.u32(r2);                  // reserved2
             hdr.u32(0);                   // reserved3 (section_64 is 80 B)
         };
-        emit_sect("__text", "__TEXT", ctor_vmaddr, text_size,
+        emit_sect("__text", "__TEXT", ctor_vmaddr, text_section_size,
                   uint32_t(text_section_off), 2,
                   S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, 0, 0);
         if (!no_embed) {
@@ -1068,10 +1126,10 @@ int emit_arm64_wrapper_dylib(const std::string& out_path,
         hdr.u32(LC_DYSYMTAB);
         hdr.u32(dysymtab_cmdsize);
         hdr.u32(0);                       // ilocalsym
-        hdr.u32(0);                       // nlocalsym
-        hdr.u32(0);                       // iextdefsym
+        hdr.u32(nlocalsym);               // nlocalsym
+        hdr.u32(nlocalsym);               // iextdefsym
         hdr.u32(uint32_t(N));             // nextdefsym
-        hdr.u32(uint32_t(N));             // iundefsym
+        hdr.u32(nlocalsym + uint32_t(N)); // iundefsym
         hdr.u32(2);                       // nundefsym
         hdr.u32(0); hdr.u32(0);           // tocoff / ntoc
         hdr.u32(0); hdr.u32(0);           // modtaboff / nmodtab

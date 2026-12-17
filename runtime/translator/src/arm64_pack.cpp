@@ -208,12 +208,35 @@ int run_arm64_pack(const std::string& in_path,
     // See AtomicOutputFile in arm32rc/macho_link.h for the full contract;
     // it is shared with the ARM32 output stage so the two paths cannot
     // disagree about how a translator output reaches the cache.
+    // MACAPK_ARM64_XCTRACE_MAP=1: emit the xctrace shadow layout. The
+    // wrapper reserves an executable __TEXT,__text region at guest_vmaddr,
+    // maps the on-disk ELF there at load time (so guest PCs are still in
+    // the wrapper's dyld-loaded Mach-O image), and carries local nlist
+    // entries for the guest exports at guest_vmaddr + st_value. xctrace /
+    // Instruments then attribute and symbolize guest frames natively.
+    // Opt-in: the wrapper's __TEXT grows by the guest mapping span, which
+    // is undesirable for normal (non-profiling) launches.
+    bool enable_xctrace_map = false;
+    if (const char* e = std::getenv("MACAPK_ARM64_XCTRACE_MAP")) {
+        enable_xctrace_map = (e[0] != '0' && e[0] != '\0');
+    }
+    uint64_t guest_span = 0;
+    if (enable_xctrace_map && !embed_blob) {
+        uint64_t max_va = 0;
+        for (const auto& ph : img.phdrs) {
+            if (ph.p_type != 1 /* PT_LOAD */) continue;
+            const uint64_t end = ph.p_vaddr + ph.p_memsz;
+            if (end > max_va) max_va = end;
+        }
+        guest_span = (max_va + 0x3fff) & ~uint64_t(0x3fff);
+    }
     arm32rc::AtomicOutputFile out(out_path);
     const int rc = emit_arm64_wrapper_dylib(
         out.write_path(), exports, img.raw.data(), img.raw.size(),
         embed_blob ? std::string() : so_path_rel,
         img.soname.empty() ? "lib.so" : img.soname,
-        "@rpath/libmacapk-bionic-shim.dylib", shim_dir, verbose, deferred_jni_onload);
+        "@rpath/libmacapk-bionic-shim.dylib", shim_dir, verbose, deferred_jni_onload,
+        guest_span);
     if (rc != 0) return rc;       // the destructor discards the staged copy
     std::string err;
     if (!out.commit(&err)) {

@@ -638,6 +638,13 @@ public:
     // wrapper. See load_common() for the (unchanged) shared tail this and
     // load() both run.
     bool load_from_path(const char* so_path_rel, const char* dbg_name);
+    // xctrace shadow layout: load the on-disk ELF so its image-relative
+    // address 0 is exactly guest_base (a 16K-aligned address inside the
+    // wrapper's reserved __TEXT,__text window). Falls back to normal ASLR
+    // placement if the guest ELF needs a 16K compatibility bias shift or
+    // MAP_FIXED fails (the wrapper region is untouched in both cases).
+    bool load_from_path_at(const char* so_path_rel, const char* dbg_name,
+                           uintptr_t guest_base);
     void* lookup(const char* name) const;
     ~Image();
 
@@ -658,6 +665,8 @@ private:
     // destructor unmaps everything it reserved instead of leaking the pad.
     void*  map_start_ = nullptr;
     size_t map_len_   = 0;
+    uintptr_t fixed_guest_base_ = 0;
+    bool fixed_mapping_ = false;
 
 public:
     // Range accessors for callers (the SEGV handler) that need to
@@ -1204,7 +1213,7 @@ Image::~Image() {
         if (macapk_frame_fn dereg = macapk_deregister_frame_fn())
             for (void* fde : registered_fdes_) dereg(fde);
     }
-    if (map_start_ && map_len_) {
+    if (map_start_ && map_len_ && !fixed_mapping_) {
         munmap(map_start_, map_len_);
     }
     if (trampoline_) {
@@ -1650,11 +1659,48 @@ bool Image::map_segments(const uint8_t* blob, size_t blob_size, int so_fd) {
             hint = (void*)want;
         }
     }
-    void* p = mmap(hint, map_len_,
-                   PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (hint && p != MAP_FAILED)
-        std::fprintf(stderr, "[hiva] %s: hint=%p -> mapped=%p\n", dbg_name_, hint, p);
+    void* p = MAP_FAILED;
+    bool used_fixed = false;
+    if (fixed_guest_base_) {
+        if (bias_shift != 0) {
+            std::fprintf(stderr,
+                "[arm64-native] %s: xctrace shadow fixed base ignored "
+                "(ELF needs %zu-byte 16K-compat bias shift); using normal ASLR\n",
+                dbg_name_, bias_shift);
+            fixed_guest_base_ = 0;
+        } else {
+            const uintptr_t want_addr = fixed_guest_base_ + span_lo;
+            if ((want_addr & (page_size_ - 1)) == 0) {
+                void* want = reinterpret_cast<void*>(want_addr);
+                p = mmap(want, map_len_, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+                if (p == want) {
+                    used_fixed = true;
+                    fixed_mapping_ = true;
+                } else {
+                    std::fprintf(stderr,
+                        "[arm64-native] %s: xctrace shadow MAP_FIXED(%p, %zu) "
+                        "failed: %s; using normal ASLR\n",
+                        dbg_name_, want, map_len_, std::strerror(errno));
+                    p = MAP_FAILED;
+                    fixed_guest_base_ = 0;
+                }
+            } else {
+                std::fprintf(stderr,
+                    "[arm64-native] %s: xctrace shadow base %#llx is not "
+                    "%zu-byte aligned; using normal ASLR\n",
+                    dbg_name_, (unsigned long long)fixed_guest_base_, page_size_);
+                fixed_guest_base_ = 0;
+            }
+        }
+    }
+    if (!used_fixed) {
+        p = mmap(hint, map_len_,
+                 PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (hint && p != MAP_FAILED)
+            std::fprintf(stderr, "[hiva] %s: hint=%p -> mapped=%p\n", dbg_name_, hint, p);
+    }
     if (p == MAP_FAILED) {
         std::fprintf(stderr,
             "[arm64-native] %s: mmap(%zu) failed: %s\n",
@@ -1673,6 +1719,11 @@ bool Image::map_segments(const uint8_t* blob, size_t blob_size, int so_fd) {
     // IMAGE span (not the reservation), so base_ + mapped_size_ still means
     // "one past the last image byte" for every caller that relies on it.
     base_ = static_cast<uint8_t*>(p) + bias_shift - span_lo;
+    if (fixed_mapping_) {
+        std::fprintf(stderr,
+            "[arm64-native] %s: mapped at xctrace shadow base=%p span=%zu\n",
+            dbg_name_, static_cast<void*>(base_), map_len_);
+    }
 
     // Populate `len` bytes at file offset `file_off` into `dst`: memcpy out
     // of `blob` when we have one (the classic Lever-1/2 embedded-blob path,
@@ -5194,6 +5245,12 @@ bool Image::load(const uint8_t* blob, size_t blob_size, const char* dbg) {
 // resident. Mirrors bionic's ElfReader::ReadElfHeader / ReadProgramHeaders
 // (both pread the fd directly, no whole-file buffer) -- confirmed against
 // aosp-mirror/platform_bionic linker/linker_phdr.cpp before writing this.
+bool Image::load_from_path_at(const char* so_path_rel, const char* dbg,
+                              uintptr_t guest_base) {
+    fixed_guest_base_ = guest_base;
+    return load_from_path(so_path_rel, dbg);
+}
+
 bool Image::load_from_path(const char* so_path_rel, const char* dbg) {
     dbg_name_ = dbg ? dbg : "?";
     page_size_ = sysconf(_SC_PAGESIZE);
@@ -5510,6 +5567,75 @@ bool Image::load_common() {
         }
     }
     lap("export index (+ MACAPK_DUMP_SYMS)");
+    // Offline symbolization support (MACAPK_SYMBOL_MAP=<path>): append this
+    // image's actual runtime function address table (ASLR-biased, absolute).
+    // One shared TSV file, one "# map" header per image followed by rows:
+    //   start<TAB>size<TAB>offset<TAB>type<TAB>name
+    // start/offset are hex, size and type are decimal, type is the ELF
+    // STT_* value (2 = FUNC, 10 = GNU_IFUNC). Rows are sorted by start;
+    // st_size is preserved so an offline resolver can use exact intervals.
+    // This is the data behind `xctrace export` raw-frame symbolization:
+    // xctrace addresses are runtime host VAs, so start = base_ + st_value.
+    if (const char* mp = std::getenv("MACAPK_SYMBOL_MAP")) {
+        if (mp[0]) {
+            static std::mutex symmap_mu;
+            static bool symmap_truncated = false;
+            std::lock_guard<std::mutex> lk(symmap_mu);
+            size_t nsyms = gnu_hash_ ? gnu_hash_symbol_count()
+                         : sysv_hash_ ? sysv_hash_[1] : 0;
+            struct MapRow {
+                uint64_t start;
+                uint64_t size;
+                uint64_t offset;
+                unsigned type;
+                std::string name;
+            };
+            std::vector<MapRow> rows;
+            rows.reserve(nsyms);
+            for (size_t i = 0; i < nsyms; ++i) {
+                const Elf64_Sym& s = symtab_[i];
+                if (s.st_shndx == 0 || s.st_name == 0
+                    || (strtab_size_ && s.st_name >= strtab_size_))
+                    continue;
+                const char* name = strtab_ + s.st_name;
+                if (!*name) continue;
+                const unsigned type = s.st_info & 0xf;
+                // Functions and code-like symbols only; data symbols are
+                // not useful as stack-frame names and can overlap gaps.
+                if (type != 2 /* STT_FUNC */ && type != 10 /* STT_GNU_IFUNC */)
+                    continue;
+                rows.push_back(MapRow{reinterpret_cast<uint64_t>(base_) + s.st_value,
+                                      s.st_size, s.st_value, type, name});
+            }
+            std::sort(rows.begin(), rows.end(),
+                      [](const MapRow& a, const MapRow& b) {
+                          return a.start < b.start;
+                      });
+            FILE* f = std::fopen(mp, symmap_truncated ? "a" : "w");
+            if (f) {
+                symmap_truncated = true;
+                std::fprintf(f,
+                    "# macapk-symbol-map v1 pid=%d module=%s base=%#llx span=%zu\n",
+                    (int)getpid(), dbg_name_ ? dbg_name_ : "?",
+                    (unsigned long long)reinterpret_cast<uint64_t>(base_),
+                    mapped_size_);
+                for (const auto& r : rows)
+                    std::fprintf(f, "%#llx\t%llu\t%#llx\t%u\t%s\n",
+                                 (unsigned long long)r.start,
+                                 (unsigned long long)r.size,
+                                 (unsigned long long)r.offset,
+                                 r.type, r.name.c_str());
+                std::fclose(f);
+                std::fprintf(stderr,
+                    "[arm64-native] %s: MACAPK_SYMBOL_MAP wrote %zu functions "
+                    "to %s\n", dbg_name_, rows.size(), mp);
+            } else {
+                std::fprintf(stderr,
+                    "[arm64-native] %s: MACAPK_SYMBOL_MAP: cannot open %s\n",
+                    dbg_name_, mp);
+            }
+        }
+    }
     apply_libfmod_jni_audio_args_patch();
     lap("apply_libfmod_jni_audio_args_patch");
     // (Tombstone: apply_libopenal_alcopendevice_patch, which overwrote the
@@ -15071,6 +15197,25 @@ void* __macapk_arm64_native_load_from_path(const char* so_path,
         return nullptr;
     }
     // Registered by load_common() itself, BEFORE guest code first ran.
+    return img;
+}
+
+// Shadow-loaded variant: the generated wrapper reserves an executable
+// __TEXT,__text window at wrapper_load + guest_vmaddr and passes that
+// runtime address here. Mapping the guest ELF at exactly that base makes
+// every guest PC fall inside the wrapper's dyld-loaded Mach-O image, so
+// xctrace/Instruments attribute and symbolize guest frames directly.
+void* __macapk_arm64_native_load_from_path_at(const char* so_path,
+                                              const char* dbg_soname,
+                                              void* guest_base) {
+    if (!macapk_arm64_load_prelude()) return nullptr;
+    auto img = new Image;
+    if (!img->load_from_path_at(so_path, dbg_soname,
+                                reinterpret_cast<uintptr_t>(guest_base))) {
+        unregister_image(img);
+        delete img;
+        return nullptr;
+    }
     return img;
 }
 
